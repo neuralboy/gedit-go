@@ -1,0 +1,28 @@
+# Compiled Windows & Unix binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+gedit
+gedit.exe
+
+# Go test binaries and coverage output
+*.test
+*.out
+coverage.txt
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Local test notes / scratch files (optional—remove if you want to track notes.txt)
+notes.txt
+untitled.txt
+
+# Windows system & IDE files
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
