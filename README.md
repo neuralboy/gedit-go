@@ -62,7 +62,7 @@ A fast, single-binary, pipe-native terminal text editor written in Go using Char
 - **Save As (`Ctrl+W`) & Live Status Metrics**: Rename or save buffers to a new path (auto-creating missing parent directories) without restarting, with live line, word, and character counts in the status bar.
 - **Incremental Search (`Ctrl+F`)**: Wrap-around case-insensitive search that jumps the cursor directly to each match.
 - **Built-in File Picker (`Ctrl+O`)**: Navigate directories and open files without leaving the editor.
-- **One-Command Rebuilds (`update.ps1`) & Automated Releases**: Rebuild locally with `.\update.ps1` and publish cross-platform binaries automatically via GitHub Actions on `v*` tags.
+- **One-Command Global Rebuilds (`rebuild.ps1`) & Automated Releases**: Rebuild, test, and install `gedit.exe` straight to `%USERPROFILE%\.local\bin\gedit.exe` with `.\rebuild.ps1` (or `.\update.ps1` for local builds), and publish cross-platform binaries automatically via GitHub Actions on `v*` tags.
 
 ---
 
@@ -122,7 +122,10 @@ all modules verified
 **Windows (PowerShell):**
 
 ```powershell
-# Quick one-command vet + test + stripped build (pass -Install to copy to %LOCALAPPDATA%\bin\gedit.exe)
+# One-command vet + test + stripped build + install to %USERPROFILE%\.local\bin\gedit.exe
+.\rebuild.ps1
+
+# Or build locally without installing (pass -Install to copy to %USERPROFILE%\.local\bin\gedit.exe)
 .\update.ps1
 
 # Or build directly
@@ -142,11 +145,11 @@ To run `gedit` from any directory:
 **Windows (PowerShell — current user PATH):**
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\bin" | Out-Null
-Copy-Item .\gedit.exe "$env:LOCALAPPDATA\bin\gedit.exe"
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.local\bin" | Out-Null
+Copy-Item .\gedit.exe "$env:USERPROFILE\.local\bin\gedit.exe"
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($userPath -notlike "*$env:LOCALAPPDATA\bin*") {
-    [Environment]::SetEnvironmentVariable("Path", "$userPath;$env:LOCALAPPDATA\bin", "User")
+if ($userPath -notlike "*$env:USERPROFILE\.local\bin*") {
+    [Environment]::SetEnvironmentVariable("Path", "$userPath;$env:USERPROFILE\.local\bin", "User")
 }
 ```
 
@@ -306,6 +309,38 @@ All built-in commands start with `:` and execute purely in-process in Go:
 | `:keys` | — | List sorted top-level keys from a JSON object, or union of keys from an array of JSON objects. |
 | `:wc` | — | Output summary: `Lines: X \| Words: Y \| Chars: Z \| Bytes: W`. |
 
+#### External Shell Filter Examples (`Ctrl+R`)
+
+Any input that does not start with `:` runs through your OS shell (`pwsh` → `powershell.exe` → `cmd.exe /C` on Windows, or `sh -c` on Unix) with a 15-second timeout and the editor buffer passed on `stdin`. Press `Tab` or `Enter` to preview, then `Enter` again to apply:
+
+```powershell
+# Windows PowerShell filters
+$input | Sort-Object -Unique
+$input | Where-Object { $_ -match 'ERROR|WARN' }
+findstr /i "timeout"
+
+# Cross-platform CLI tools (if installed on PATH)
+jq '.items[] | {id, name}'
+python -c "import sys; print(sys.stdin.read().upper(), end='')"
+```
+
+```bash
+# macOS / Linux (sh -c)
+sort -u | nl -ba
+awk -F, '$3 > 100 {print $1, $3}'
+sed 's/foo/bar/g'
+```
+
+### Smart Preview Modes (`Ctrl+P`)
+
+Press `Ctrl+P` to preview the buffer, then press `Tab` to cycle through three modes:
+
+| Mode | Behavior |
+| --- | --- |
+| `SMART` | Uses `--ext`, file extension, or content heuristics (`detectBufferType`) to render:<br>• **JSON**: Pretty-printed with Chroma + `Object (N keys)` / `Array (N items)` banner, or exact `Ln X, Col Y` + `>>>` syntax error pointer.<br>• **CSV / TSV**: Width-clamped aligned table plus `count`, `min`, `max`, `avg` stats for numeric columns.<br>• **Markdown**: Styled headings, horizontal rules, blockquotes, checkboxes (`☑`/`☐`), bullets, inline code, and Chroma-highlighted fenced code blocks.<br>• **Diff / Patch**: Colored `+`/`-` lines, `@@` hunks, and file headers.<br>• **Other code**: Chroma `terminal256` highlighting (`monokai` theme). |
+| `SYNTAX` | Forces raw Chroma syntax highlighting for the detected or `--ext` language. |
+| `STATS` | Displays source, type, line/word/char/byte counts, longest line length, plus structural outlines (Go `func`/`type` AST via `go/parser`, Markdown headings, or JSON top-level keys). |
+
 ---
 
 ## Architecture
@@ -325,7 +360,8 @@ gedit-go/
 ├── tty_unix.go          # Unix build-tagged TTY (/dev/tty) & shell (sh -c)
 ├── pipe_test.go         # Unit tests for built-in transforms and shell pipeline execution
 ├── preview_test.go      # Unit tests for type detection, JSON, CSV, Markdown, and Go AST stats previews
-├── update.ps1           # One-command Windows rebuild script (vet, test, stripped build, optional install)
+├── rebuild.ps1          # One-command Windows vet, test, stripped build, and .local\bin\gedit.exe install
+├── update.ps1           # Local Windows vet, test, and stripped build script (optional -Install)
 ├── go.mod               # Go 1.26.0 module definition and direct dependencies
 ├── go.sum               # Cryptographic dependency checksums
 └── .gitignore           # Ignores compiled binaries (*.exe, gedit, gedit-go.exe), test outputs, IDE dirs
@@ -424,8 +460,10 @@ detectBufferType(filename, --ext, content)
 
 | Command | Description |
 | --- | --- |
-| `.\update.ps1` | Run `go vet`, `go test`, and build stripped `gedit.exe` (auto-updates `%LOCALAPPDATA%\bin\gedit.exe` if already installed). |
-| `.\update.ps1 -SkipTests -Install` | Fast rebuild of `gedit.exe` skipping tests and installing to `%LOCALAPPDATA%\bin\gedit.exe`. |
+| `.\rebuild.ps1` | Run `go vet`, `go test`, build stripped `gedit.exe`, and install to `%USERPROFILE%\.local\bin\gedit.exe`. |
+| `.\rebuild.ps1 -SkipTests` | Fast rebuild + global install to `%USERPROFILE%\.local\bin\gedit.exe` without running tests. |
+| `.\update.ps1` | Run `go vet`, `go test`, and build local `gedit.exe` (auto-updates `%USERPROFILE%\.local\bin\gedit.exe` if already present). |
+| `.\update.ps1 -SkipTests -Install` | Fast local rebuild of `gedit.exe` skipping tests and installing to `%USERPROFILE%\.local\bin\gedit.exe`. |
 | `go run . [file]` | Compile and launch `gedit-go` immediately from source. |
 | `go build -o gedit.exe .` | Build the Windows executable (`gedit.exe`, ignored by `.gitignore`). |
 | `go build -o gedit .` | Build the macOS/Linux executable (`gedit`, ignored by `.gitignore`). |
@@ -574,7 +612,7 @@ sha256sum dist/* > dist/checksums.txt
 
 ### Installing System-Wide
 
-- **Windows**: Place `gedit.exe` inside a directory on `%PATH%` (such as `%LOCALAPPDATA%\bin` or `C:\Tools`).
+- **Windows**: Place `gedit.exe` inside a directory on `%PATH%` (such as `%USERPROFILE%\.local\bin` or `C:\Tools`). `.\rebuild.ps1` installs directly to `%USERPROFILE%\.local\bin\gedit.exe`.
 - **macOS / Linux**: Install to `/usr/local/bin/gedit` with executable permissions (`chmod +x`).
 
 ### Containerized Build (Docker)

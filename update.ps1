@@ -36,7 +36,7 @@ try {
     $sizeMB = [Math]::Round((Get-Item $builtPath).Length / 1MB, 2)
     Write-Host ("==> Built {0} ({1} MB)" -f $builtPath, $sizeMB) -ForegroundColor Green
 
-    $installDir = Join-Path $env:LOCALAPPDATA "bin"
+    $installDir = Join-Path $env:USERPROFILE ".local\bin"
     $installPath = Join-Path $installDir "gedit.exe"
     if ($Install -or (Test-Path $installPath)) {
         New-Item -ItemType Directory -Force -Path $installDir | Out-Null
