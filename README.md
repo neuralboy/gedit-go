@@ -584,14 +584,16 @@ Because `gedit-go` is a standalone, single-binary CLI/TUI tool with no backend s
 
 1. **`test` job**: Runs `go vet ./...` and `go test -v ./...` on both `ubuntu-latest` and `windows-latest`.
 2. **`build` job**: Cross-compiles 6 static (`CGO_ENABLED=0`) stripped binaries (`windows/amd64`, `windows/arm64`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`).
-3. **`release` job** *(on `v*` tags)*: Generates `checksums.txt` (`sha256sum`) and publishes a GitHub Release with all binaries attached and auto-generated release notes.
+3. **`release` job** *(on `v*` tags or manual runs with `tag` input)*: Generates `checksums.txt` (`sha256sum`) and publishes a GitHub Release with all binaries attached and auto-generated release notes.
 
-To cut a new release:
+To cut and publish a new release, use **either**:
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+- **Option A — Tag push:**
+  ```bash
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+- **Option B — Manual GitHub Actions run:** Open **Actions → Release Build → Run workflow**, enter a tag such as `v0.1.0` in the `tag` field, and run the workflow (leaving `tag` empty builds artifacts without publishing a Release).
 
 ### Release Builds & Cross-Compilation (Manual)
 
