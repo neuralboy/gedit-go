@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/filepicker"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -28,6 +29,7 @@ type model struct {
 	textarea    textarea.Model
 	searchInput textinput.Model
 	pipeInput   textinput.Model
+	saveAsInput textinput.Model
 	preview     viewport.Model
 	filepicker  filepicker.Model
 
@@ -35,6 +37,7 @@ type model struct {
 	previewing  bool
 	pickingFile bool
 	piping      bool
+	savingAs    bool
 
 	filename    string
 	explicitExt string
@@ -79,6 +82,10 @@ func initialModel(filename, initialContent, explicitExt string, fromStdin, hasFi
 	pi.Placeholder = ":sort, :json, :grep foo, or shell command (jq, Sort-Object)..."
 	pi.Prompt = "Pipe | "
 
+	sai := textinput.New()
+	sai.Placeholder = "Enter file path to save as (Enter: save, Esc: cancel)..."
+	sai.Prompt = "Save As: "
+
 	vp := viewport.New(80, 20)
 
 	fp := filepicker.New()
@@ -102,6 +109,7 @@ func initialModel(filename, initialContent, explicitExt string, fromStdin, hasFi
 		textarea:    ta,
 		searchInput: si,
 		pipeInput:   pi,
+		saveAsInput: sai,
 		preview:     vp,
 		filepicker:  fp,
 		filename:    filename,
@@ -121,9 +129,31 @@ func (m model) Init() tea.Cmd {
 
 func (m model) defaultStatus() string {
 	if m.pipedOut {
-		return "Ctrl+D: Emit & Quit | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+F: Find | Ctrl+C: Abort"
+		return "Ctrl+D: Emit & Quit | Ctrl+W: Save As | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+F: Find | Ctrl+C: Abort"
 	}
-	return "Ctrl+S: Save | Ctrl+O: Open | Ctrl+F: Find | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+Q: Quit"
+	return "Ctrl+S: Save | Ctrl+W: Save As | Ctrl+O: Open | Ctrl+F: Find | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+Q: Quit"
+}
+
+func countWordsAndChars(s string) (words, chars int) {
+	return len(strings.Fields(s)), utf8.RuneCountInString(s)
+}
+
+func (m *model) saveBufferTo(target string) error {
+	dir := filepath.Dir(target)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(target, []byte(m.textarea.Value()), 0644); err != nil {
+		return err
+	}
+	m.filename = target
+	m.hasFile = true
+	m.fromStdin = false
+	m.dirty = false
+	m.quitWarn = false
+	return nil
 }
 
 func (m *model) pushUndo() {
@@ -251,8 +281,10 @@ func (m *model) exitOverlaysToEdit() tea.Cmd {
 	m.previewing = false
 	m.pickingFile = false
 	m.searching = false
+	m.savingAs = false
 	m.pipeInput.Blur()
 	m.searchInput.Blur()
+	m.saveAsInput.Blur()
 	m.textarea.Focus()
 	m.status = m.defaultStatus()
 	return textarea.Blink
@@ -331,6 +363,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.filepicker.SetHeight(max(1, bodyHeight-2))
 		m.searchInput.Width = max(10, msg.Width-10)
 		m.pipeInput.Width = max(10, msg.Width-10)
+		m.saveAsInput.Width = max(10, msg.Width-12)
 		if m.previewing {
 			m.refreshPreview()
 		}
@@ -343,7 +376,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.emitStdout = false
 				return m, tea.Quit
 			}
-			if m.piping || m.previewing || m.searching || m.pickingFile {
+			if m.piping || m.previewing || m.searching || m.pickingFile || m.savingAs {
 				return m, m.exitOverlaysToEdit()
 			}
 
@@ -378,26 +411,45 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			target := m.filename
 			if !m.hasFile {
 				target = "untitled.txt"
-				m.filename = target
-				m.hasFile = true
 			}
-			err := os.WriteFile(target, []byte(m.textarea.Value()), 0644)
-			if err != nil {
+			if err := m.saveBufferTo(target); err != nil {
 				m.status = fmt.Sprintf("Error saving: %v", err)
 			} else {
-				m.dirty = false
-				m.quitWarn = false
 				m.status = fmt.Sprintf("Saved %d bytes to %s", len(m.textarea.Value()), target)
 			}
 			return m, nil
+
+		case tea.KeyCtrlW:
+			if m.savingAs {
+				return m, m.exitOverlaysToEdit()
+			}
+			m.searching = false
+			m.pickingFile = false
+			m.previewing = false
+			m.piping = false
+			m.searchInput.Blur()
+			m.pipeInput.Blur()
+			m.textarea.Blur()
+			m.savingAs = true
+			prefill := "untitled.txt"
+			if m.hasFile && m.filename != "" && m.filename != "[stdin]" {
+				prefill = m.filename
+			}
+			m.saveAsInput.SetValue(prefill)
+			m.saveAsInput.CursorEnd()
+			m.saveAsInput.Focus()
+			m.status = "Type new file path • Enter: Save • Esc: Cancel"
+			return m, textinput.Blink
 
 		case tea.KeyCtrlO:
 			m.pickingFile = !m.pickingFile
 			m.searching = false
 			m.previewing = false
 			m.piping = false
+			m.savingAs = false
 			m.pipeInput.Blur()
 			m.searchInput.Blur()
+			m.saveAsInput.Blur()
 			if m.pickingFile {
 				m.textarea.Blur()
 				m.status = "OPEN FILE: Up/Down: navigate • Right/Enter: open folder/file • Left: parent dir • Esc: cancel"
@@ -412,8 +464,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.searching = false
 			m.pickingFile = false
 			m.piping = false
+			m.savingAs = false
 			m.pipeInput.Blur()
 			m.searchInput.Blur()
+			m.saveAsInput.Blur()
 			if m.previewing {
 				m.textarea.Blur()
 				m.refreshPreview()
@@ -429,6 +483,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.piping {
 				return m, m.exitOverlaysToEdit()
 			}
+			m.savingAs = false
+			m.saveAsInput.Blur()
 			m.enterPipeMode()
 			return m, textinput.Blink
 
@@ -436,7 +492,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.previewing = false
 			m.pickingFile = false
 			m.piping = false
+			m.savingAs = false
 			m.pipeInput.Blur()
+			m.saveAsInput.Blur()
 			m.searching = true
 			m.textarea.Blur()
 			m.searchInput.Focus()
@@ -444,7 +502,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, textinput.Blink
 
 		case tea.KeyCtrlZ:
-			if !m.piping && !m.previewing && !m.searching && !m.pickingFile {
+			if !m.piping && !m.previewing && !m.searching && !m.pickingFile && !m.savingAs {
 				if m.popUndo() {
 					m.status = "Undid last bulk change"
 				} else {
@@ -591,6 +649,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		// Controls when Save As prompt is open
+		if m.savingAs {
+			switch msg.Type {
+			case tea.KeyEsc:
+				return m, m.exitOverlaysToEdit()
+
+			case tea.KeyEnter:
+				target := strings.TrimSpace(m.saveAsInput.Value())
+				if target == "" {
+					m.status = "Save As error: file path cannot be empty"
+					return m, nil
+				}
+				if err := m.saveBufferTo(target); err != nil {
+					m.status = fmt.Sprintf("Error saving %s: %v", target, err)
+					return m, nil
+				}
+				blinkCmd := m.exitOverlaysToEdit()
+				m.status = fmt.Sprintf("Saved %d bytes to %s", len(m.textarea.Value()), target)
+				return m, blinkCmd
+			}
+
+			m.saveAsInput, cmd = m.saveAsInput.Update(msg)
+			return m, cmd
+		}
+
 		// Controls when Search bar is open
 		if m.searching {
 			switch msg.Type {
@@ -650,16 +733,20 @@ func (m model) View() string {
 		modeLabel = "PREVIEW: " + m.previewMode.String()
 	} else if m.pickingFile {
 		modeLabel = "OPEN FILE"
+	} else if m.savingAs {
+		modeLabel = "SAVE AS"
 	}
 
-	bufType := strings.ToUpper(detectBufferType(m.filename, m.explicitExt, m.textarea.Value()))
+	val := m.textarea.Value()
+	bufType := strings.ToUpper(detectBufferType(m.filename, m.explicitExt, val))
 	pipeBadge := ""
 	if m.pipedOut {
 		pipeBadge = " [PIPE OUT]"
 	}
+	words, chars := countWordsAndChars(val)
 
 	statusBar := statusStyle.Render(
-		fmt.Sprintf(" [%s] [%s]%s %s%s  |  Ln %d", modeLabel, bufType, pipeBadge, m.filename, modFlag, m.textarea.Line()+1),
+		fmt.Sprintf(" [%s] [%s]%s %s%s  |  Ln %d  |  %d words, %d chars", modeLabel, bufType, pipeBadge, m.filename, modFlag, m.textarea.Line()+1, words, chars),
 	)
 
 	var body string
@@ -683,6 +770,8 @@ func (m model) View() string {
 		bottomBar = m.searchInput.View()
 	} else if m.piping {
 		bottomBar = m.pipeInput.View()
+	} else if m.savingAs {
+		bottomBar = m.saveAsInput.View()
 	}
 
 	return fmt.Sprintf("%s\n%s\n%s", body, statusBar, bottomBar)
