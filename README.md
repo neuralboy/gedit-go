@@ -98,7 +98,7 @@ Follow these steps on a fresh machine to build and run `gedit-go` locally.
 ### 1. Clone the Repository
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/neuralboy/gedit-go.git
 cd gedit-go
 ```
 
@@ -124,13 +124,6 @@ all modules verified
 **Windows (PowerShell):**
 
 ```powershell
-# One-command vet + test + stripped build + install to %USERPROFILE%\.local\bin\gedit.exe
-.\rebuild.ps1
-
-# Or build locally without installing (pass -Install to copy to %USERPROFILE%\.local\bin\gedit.exe)
-.\update.ps1
-
-# Or build directly
 go build -o gedit.exe .
 ```
 
@@ -737,5 +730,3 @@ docker run --rm -it gedit-go
 ---
 
 ## License
-
-No `LICENSE` file is currently included in this repository. Add a `LICENSE` file (such as MIT or Apache-2.0) before public distribution if needed.
