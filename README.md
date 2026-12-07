@@ -59,7 +59,8 @@ A fast, single-binary, pipe-native terminal text editor written in Go using Char
     - **Other Languages**: Chroma `terminal256` syntax highlighting (`monokai` style).
   - **SYNTAX mode**: Forces raw Chroma syntax highlighting for the detected or `--ext` type.
   - **STATS mode**: Displays source metadata, line/word/char/byte counts, longest line length, and structural outlines (Go `func`/`type` AST declarations via `go/parser`, Markdown headings, or JSON top-level keys).
-- **Save As (`Ctrl+W`) & Live Status Metrics**: Rename or save buffers to a new path (auto-creating missing parent directories) without restarting, with live line, word, and character counts in the status bar.
+- **Save As (`Ctrl+W`) & Live Status Metrics**: Rename or save buffers to a new path (auto-creating missing parent directories) without restarting, with cached $O(1)$ line, word, and character counts in the status bar.
+- **Fast Navigation, Replace, Help & Instant Paste**: Jump to any line (`Ctrl+G`), interactively Find & Replace (`Ctrl+H`), open the built-in Shortcuts & Commands overlay (`F1`), and paste arbitrarily large clipboard payloads (`Ctrl+V` or terminal bracketed paste) instantaneously with unlimited line capacity (`MaxHeight = 0`).
 - **Incremental Search (`Ctrl+F`)**: Wrap-around case-insensitive search that jumps the cursor directly to each match.
 - **Built-in File Picker (`Ctrl+O`)**: Navigate directories and open files without leaving the editor.
 - **One-Command Global Rebuilds (`rebuild.ps1`) & Automated Releases**: Rebuild, test, and install `gedit.exe` straight to `%USERPROFILE%\.local\bin\gedit.exe` with `.\rebuild.ps1` (or `.\update.ps1` for local builds), and publish cross-platform binaries automatically via GitHub Actions on `v*` tags.
@@ -75,6 +76,7 @@ A fast, single-binary, pipe-native terminal text editor written in Go using Char
 | **UI Components** | `github.com/charmbracelet/bubbles` | `v1.0.1` (`textarea`, `textinput`, `viewport`, `filepicker`) |
 | **Terminal Styling** | `github.com/charmbracelet/lipgloss` | `v1.1.1` |
 | **Syntax Highlighting** | `github.com/alecthomas/chroma/v2` | `v2.27.0` (`terminal256`, `monokai`) |
+| **Clipboard** | `github.com/atotto/clipboard` | `v0.1.4` (instant `Ctrl+V` OS clipboard reads) |
 | **Standard Library** | `go/parser`, `go/ast`, `encoding/json`, `encoding/csv`, `os/exec`, `flag` | Zero-dependency parsing, AST outlines, and shell piping |
 
 ---
@@ -244,10 +246,14 @@ curl -s https://httpbin.org/json | ./gedit --ext json --stdout | jq .
 | `Ctrl+S` | Save buffer to current file (or emit & quit if `[stdin]` with pipe-out active; saves to `untitled.txt` if `[stdin]` without pipe-out). |
 | `Ctrl+W` | Open **Save As** prompt to save/rename the buffer to a new path without restarting (creates parent directories if needed). |
 | `Ctrl+O` | Toggle File Picker overlay. |
+| `Ctrl+V` | Instant OS clipboard paste (supports large multi-thousand-line payloads & `Ctrl+Z` undo). |
+| `Ctrl+G` | Open **Go to Line** prompt (`1..N`). |
 | `Ctrl+F` | Open incremental Find bar. |
+| `Ctrl+H` | Open interactive **Find & Replace** bar. |
 | `Ctrl+R` | Toggle Pipe Workbench overlay. |
 | `Ctrl+P` | Toggle Smart Preview overlay. |
-| `Ctrl+Z` | Undo last bulk Pipe Workbench transform (up to 50 snapshots). |
+| `Ctrl+Z` | Undo last bulk paste, replace, or Pipe Workbench transform (up to 50 snapshots). |
+| `F1` | Toggle scrollable **Shortcuts & Pipe Commands Help** overlay. |
 | `Ctrl+D` | *(Pipe-out mode only)* Emit buffer to `stdout` and exit with code `0`. |
 | `Ctrl+C` | *(Pipe-out mode)* Abort immediately with exit code `1` and emit nothing. *(Normal mode)* Cancel active overlay back to Edit mode. |
 | `Ctrl+Q` | Quit editor (prompts once if buffer has unsaved edits, or in pipe-out mode warns before quitting without emitting). |
@@ -271,12 +277,20 @@ curl -s https://httpbin.org/json | ./gedit --ext json --stdout | jq .
 | `Up` / `Down` / `PgUp` / `PgDn` | Scroll preview content. |
 | `Esc` / `Ctrl+P` / `Ctrl+C` | Return to Edit mode. |
 
-#### Save As (`Ctrl+W`), Find Bar (`Ctrl+F`) & File Picker (`Ctrl+O`)
+#### Save As (`Ctrl+W`), Go to Line (`Ctrl+G`), Find (`Ctrl+F`), Find & Replace (`Ctrl+H`), Help (`F1`) & File Picker (`Ctrl+O`)
 
 | Mode | Key | Action |
 | --- | --- | --- |
 | **Save As** | `Enter` | Save buffer to the entered path (creating parent directories if needed) and switch active filename. |
 | **Save As** | `Esc` / `Ctrl+W` / `Ctrl+C` | Cancel and return to Edit mode. |
+| **Go to Line** | `Enter` | Jump cursor to the specified line (`1..N`, clamped to buffer bounds). |
+| **Go to Line** | `Esc` / `Ctrl+G` / `Ctrl+C` | Cancel and return to Edit mode. |
+| **Find & Replace** | `Tab` / `Shift+Tab` | Switch focus between `Find:` and `Replace:` inputs. |
+| **Find & Replace** | `Enter` | Replace next exact match (wraps around buffer; undoable via `Ctrl+Z`). |
+| **Find & Replace** | `Ctrl+A` | Replace all occurrences in buffer and return to Edit mode (undoable via `Ctrl+Z`). |
+| **Find & Replace** | `Esc` / `Ctrl+H` / `Ctrl+C` | Close Find & Replace bar and return to Edit mode. |
+| **Help (`F1`)** | `Up` / `Down` / `PgUp` / `PgDn` | Scroll shortcuts & pipe commands reference. |
+| **Help (`F1`)** | `Esc` / `F1` / `Ctrl+C` | Return to Edit mode. |
 | **Find** | `Enter` | Jump to next case-insensitive match (wraps around buffer). |
 | **Find** | `Esc` / `Ctrl+C` | Close Find bar and return to Edit mode. |
 | **File Picker** | `Up` / `Down` | Move selection cursor. |
@@ -352,8 +366,8 @@ gedit-go/
 ├── .github/
 │   └── workflows/
 │       └── release.yml  # GitHub Actions CI & multi-platform release workflow (v* tags)
-├── main.go              # CLI entrypoint, TTY wiring, Save As, word/char status bar, Bubble Tea loop
-├── main_test.go         # Unit tests for Save As (Ctrl+W) and word/character count status bar
+├── main.go              # CLI entrypoint, TTY wiring, instant paste, Save As, GoTo, Replace, F1 Help
+├── main_test.go         # Unit & performance tests for Save As, GoTo, Replace, F1 Help, large paste & counts
 ├── pipe.go              # Pipe Workbench engine: 18 built-in :transforms, arg parser, async shell runner
 ├── preview.go           # Buffer type detection, JSON/CSV/Markdown/Diff/Chroma/Go-AST Stats renderers
 ├── tty_windows.go       # Windows build-tagged TTY (CONIN$/CONOUT$) & shell (pwsh/powershell.exe/cmd.exe)
@@ -373,10 +387,10 @@ gedit-go/
 
 1. **`Init()`**: Starts cursor blinking (`textarea.Blink`) and initializes the working directory listing (`m.filepicker.Init()`).
 2. **`Update(msg tea.Msg)`**: Handles:
-   - `pipeResultMsg` (async external shell completion, guarded by `msg.seq == m.pipeSeq` so stale runs never overwrite newer previews).
+   - `pipeResultMsg` (async external shell completion, guarded by `msg.seq == m.pipeSeq` so stale runs never overwrite newer previews) and `metricsRefreshMsg` (debounced 150ms status-bar type/word/char recalculation).
    - `tea.WindowSizeMsg` (resizes `textarea`, `viewport`, `filepicker`, and `textinput` widths/heights, reserving 2 header lines in overlay modes so the status bar never clips).
-   - `tea.KeyMsg` (global `Ctrl+*` shortcuts first, then active overlay routing for `pickingFile`, `previewing`, `piping`, or `searching`, then normal `textarea` editing with dirty tracking).
-3. **`View()`**: Renders the active body (`textarea`, `filepicker`, Pipe Workbench viewport, or Smart Preview viewport), a reverse-video status bar (`[MODE] [TYPE] [PIPE OUT] filename [modified] | Ln N | X words, Y chars`), and the bottom bar (status hints, `Find: ` input, `Save As: ` input, or `Pipe | ` input).
+   - `tea.KeyMsg` (guards global `Ctrl+*` / `F1` shortcuts with `!msg.Paste`, routes instant `Ctrl+V` / bracketed paste via `pasteText`, routes active overlays for `helping`, `goingToLine`, `replacing`, `pickingFile`, `previewing`, `piping`, `savingAs`, or `searching`, then normal $O(1)$ `textarea` editing).
+3. **`View()`**: Renders the active body (`textarea`, `filepicker`, Help viewport, Pipe Workbench viewport, or Smart Preview viewport), a reverse-video status bar (`[MODE] [TYPE] [PIPE OUT] filename [modified] | Ln N | X words, Y chars` from cached metrics), and the bottom bar (status hints, `Find: `, `Replace:`, `Go to line: `, `Save As: `, or `Pipe | ` input).
 
 ### Pipe-Native TTY Data Flow
 
@@ -523,9 +537,13 @@ ok      gedit-go        5.148s
 
 ```text
 ├── main_test.go
-│   ├── TestCountWordsAndChars     # Empty, whitespace/newline, and Unicode rune counting
+│   ├── TestCountWordsAndChars       # Empty, whitespace/newline, and Unicode rune counting
 │   ├── TestViewShowsWordAndCharCounts # Status bar word/char rendering
-│   └── TestSaveAsWorkflow         # Ctrl+W prefill, empty validation, Esc cancel, nested path save
+│   ├── TestSaveAsWorkflow           # Ctrl+W prefill, empty validation, Esc cancel, nested path save
+│   ├── TestGoToLineWorkflow         # Ctrl+G valid jump, invalid input, clamping, Esc cancel
+│   ├── TestFindAndReplaceWorkflow   # Ctrl+H Tab switch, single replace, Ctrl+A replace all, Ctrl+Z undo
+│   ├── TestHelpOverlayWorkflow      # F1 shortcuts/commands overlay & Esc close
+│   └── TestLargePastePerformance    # 1,200-line (~60KB) paste under 2s with no 99-line cap
 ├── pipe_test.go
 │   ├── TestIsBuiltinPipe       # Verifies :prefix detection
 │   ├── TestBuiltinTransforms   # 22 table-driven cases covering all 18 :commands & error paths

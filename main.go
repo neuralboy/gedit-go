@@ -7,9 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/filepicker"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -25,19 +28,31 @@ type pipeResultMsg struct {
 	res pipeResult
 }
 
+type metricsRefreshMsg struct {
+	seq int
+}
+
 type model struct {
-	textarea    textarea.Model
-	searchInput textinput.Model
-	pipeInput   textinput.Model
-	saveAsInput textinput.Model
-	preview     viewport.Model
-	filepicker  filepicker.Model
+	textarea         textarea.Model
+	searchInput      textinput.Model
+	pipeInput        textinput.Model
+	saveAsInput      textinput.Model
+	gotoInput        textinput.Model
+	replaceFindInput textinput.Model
+	replaceWithInput textinput.Model
+	preview          viewport.Model
+	filepicker       filepicker.Model
 
 	searching   bool
 	previewing  bool
 	pickingFile bool
 	piping      bool
 	savingAs    bool
+	goingToLine bool
+	replacing   bool
+	helping     bool
+
+	replaceFocus int
 
 	filename    string
 	explicitExt string
@@ -52,6 +67,11 @@ type model struct {
 	quitWarn bool
 	width    int
 	height   int
+
+	cachedBufType string
+	cachedWords   int
+	cachedChars   int
+	metricsSeq    int
 
 	previewMode   previewMode
 	previewHeader string
@@ -72,6 +92,8 @@ func initialModel(filename, initialContent, explicitExt string, fromStdin, hasFi
 	ta := textarea.New()
 	ta.Placeholder = "Start typing..."
 	ta.ShowLineNumbers = true
+	ta.MaxHeight = 0
+	ta.CharLimit = 0
 	ta.Focus()
 
 	si := textinput.New()
@@ -85,6 +107,18 @@ func initialModel(filename, initialContent, explicitExt string, fromStdin, hasFi
 	sai := textinput.New()
 	sai.Placeholder = "Enter file path to save as (Enter: save, Esc: cancel)..."
 	sai.Prompt = "Save As: "
+
+	gi := textinput.New()
+	gi.Placeholder = "Line number (Enter: jump, Esc: cancel)..."
+	gi.Prompt = "Go to line: "
+
+	rfi := textinput.New()
+	rfi.Placeholder = "text to find"
+	rfi.Prompt = "Find: "
+
+	rwi := textinput.New()
+	rwi.Placeholder = "replacement"
+	rwi.Prompt = "Replace: "
 
 	vp := viewport.New(80, 20)
 
@@ -106,20 +140,24 @@ func initialModel(filename, initialContent, explicitExt string, fromStdin, hasFi
 	}
 
 	m := model{
-		textarea:    ta,
-		searchInput: si,
-		pipeInput:   pi,
-		saveAsInput: sai,
-		preview:     vp,
-		filepicker:  fp,
-		filename:    filename,
-		explicitExt: explicitExt,
-		fromStdin:   fromStdin,
-		hasFile:     hasFile,
-		pipedOut:    pipedOut,
-		dirty:       fromStdin && initialContent != "",
+		textarea:         ta,
+		searchInput:      si,
+		pipeInput:        pi,
+		saveAsInput:      sai,
+		gotoInput:        gi,
+		replaceFindInput: rfi,
+		replaceWithInput: rwi,
+		preview:          vp,
+		filepicker:       fp,
+		filename:         filename,
+		explicitExt:      explicitExt,
+		fromStdin:        fromStdin,
+		hasFile:          hasFile,
+		pipedOut:         pipedOut,
+		dirty:            fromStdin && initialContent != "",
 	}
 	m.status = m.defaultStatus()
+	m.refreshMetricsNow()
 	return m
 }
 
@@ -129,13 +167,86 @@ func (m model) Init() tea.Cmd {
 
 func (m model) defaultStatus() string {
 	if m.pipedOut {
-		return "Ctrl+D: Emit & Quit | Ctrl+W: Save As | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+F: Find | Ctrl+C: Abort"
+		return "^D Emit&Quit | ^S Save | ^W SaveAs | ^R Pipe | ^P Preview | ^G GoTo | F1 Help | ^C Abort"
 	}
-	return "Ctrl+S: Save | Ctrl+W: Save As | Ctrl+O: Open | Ctrl+F: Find | Ctrl+R: Pipe | Ctrl+P: Preview | Ctrl+Q: Quit"
+	return "^S Save | ^W SaveAs | ^F Find | ^H Replace | ^G GoTo | ^R Pipe | ^P Preview | F1 Help | ^Q Quit"
 }
 
 func countWordsAndChars(s string) (words, chars int) {
 	return len(strings.Fields(s)), utf8.RuneCountInString(s)
+}
+
+func (m *model) refreshMetricsNow() {
+	val := m.textarea.Value()
+	m.cachedBufType = strings.ToUpper(detectBufferType(m.filename, m.explicitExt, val))
+	m.cachedWords, m.cachedChars = countWordsAndChars(val)
+}
+
+func (m *model) scheduleMetricsRefresh() tea.Cmd {
+	m.metricsSeq++
+	seq := m.metricsSeq
+	return tea.Tick(150*time.Millisecond, func(time.Time) tea.Msg {
+		return metricsRefreshMsg{seq: seq}
+	})
+}
+
+func isMutatingKey(msg tea.KeyMsg) bool {
+	switch msg.Type {
+	case tea.KeyRunes, tea.KeySpace, tea.KeyEnter, tea.KeyTab,
+		tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlK, tea.KeyCtrlU:
+		return true
+	}
+	return false
+}
+
+func (m *model) pasteText(text string) {
+	clean := strings.ReplaceAll(text, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	m.pushUndo()
+	m.textarea.InsertString(clean)
+	m.dirty = true
+	m.quitWarn = false
+	m.refreshMetricsNow()
+	m.status = fmt.Sprintf("Pasted %d chars (Ctrl+Z to undo)", utf8.RuneCountInString(clean))
+}
+
+func helpOverlayText() string {
+	return strings.TrimSpace(`GEDIT-GO KEYBOARD SHORTCUTS & COMMANDS
+
+File & Editing:
+  Ctrl+S            Save buffer to current file (or emit in pipe-out [stdin] mode)
+  Ctrl+W            Save As (rename or save to a new path without restarting)
+  Ctrl+O            Open file picker (Up/Down/Left/Right/Enter, Esc to cancel)
+  Ctrl+V            Instant clipboard paste (supports large files & Ctrl+Z undo)
+  Ctrl+Z            Undo last bulk paste, replace, or Pipe Workbench transform
+  Ctrl+D            (Pipe-out mode) Emit edited buffer to stdout and exit
+  Ctrl+Q            Quit editor (warns if unsaved edits or un-emitted pipe output)
+  Ctrl+C            (Pipe-out mode) Abort with exit code 1; otherwise close overlay
+  F1                Toggle this shortcuts & commands help screen
+
+Navigation & Search:
+  Ctrl+G            Go to Line (jump directly to line 1..N)
+  Ctrl+F            Incremental Find (Enter: next match, Esc: close)
+  Ctrl+H            Find & Replace (Tab: switch field, Enter: next, Ctrl+A: all)
+
+Smart Preview (Ctrl+P):
+  Ctrl+P            Toggle Smart Context-Aware Preview
+  Tab               Cycle preview mode: SMART -> SYNTAX -> STATS
+  Up/Down/PgUp/PgDn Scroll preview content
+
+Pipe Workbench (Ctrl+R):
+  Ctrl+R            Open interactive Pipe Workbench
+  :sort / :rsort    Sort lines ascending / descending
+  :uniq / :reverse  Deduplicate (first-seen order) / reverse line order
+  :trim / :nonempty Trim line whitespace / drop blank lines
+  :upper / :lower   Convert buffer to UPPERCASE / lowercase
+  :numbers          Prefix lines with right-aligned line numbers
+  :grep / :grepv    Keep or drop lines matching regex (case-insensitive)
+  :replace <o> <n>  Replace all occurrences (supports quotes, \n, \t)
+  :head [n]/:tail   Keep first or last n lines (default 10)
+  :json / :minify   Pretty-print or compact JSON
+  :keys / :wc       List sorted JSON keys / word, line, char, byte summary
+  <shell cmd>       Run PowerShell/sh filter on stdin (Tab/Enter preview, 2nd Enter apply)`)
 }
 
 func (m *model) saveBufferTo(target string) error {
@@ -153,6 +264,7 @@ func (m *model) saveBufferTo(target string) error {
 	m.fromStdin = false
 	m.dirty = false
 	m.quitWarn = false
+	m.refreshMetricsNow()
 	return nil
 }
 
@@ -175,6 +287,7 @@ func (m *model) popUndo() bool {
 	m.undoStack = m.undoStack[:len(m.undoStack)-1]
 	m.textarea.SetValue(prev)
 	m.dirty = true
+	m.refreshMetricsNow()
 	return true
 }
 
@@ -192,6 +305,7 @@ func (m *model) loadFile(path string) {
 	m.dirty = false
 	m.quitWarn = false
 	m.undoStack = nil
+	m.refreshMetricsNow()
 	m.status = fmt.Sprintf("Opened %s (%d bytes)", filepath.Base(path), len(data))
 }
 
@@ -257,6 +371,15 @@ func (m *model) enterPipeMode() {
 	m.searching = false
 	m.pickingFile = false
 	m.previewing = false
+	m.savingAs = false
+	m.goingToLine = false
+	m.replacing = false
+	m.helping = false
+	m.searchInput.Blur()
+	m.saveAsInput.Blur()
+	m.gotoInput.Blur()
+	m.replaceFindInput.Blur()
+	m.replaceWithInput.Blur()
 	m.textarea.Blur()
 	m.pipeInput.Focus()
 	m.pipeHistIdx = len(m.pipeHistory)
@@ -282,12 +405,129 @@ func (m *model) exitOverlaysToEdit() tea.Cmd {
 	m.pickingFile = false
 	m.searching = false
 	m.savingAs = false
+	m.goingToLine = false
+	m.replacing = false
+	m.helping = false
 	m.pipeInput.Blur()
 	m.searchInput.Blur()
 	m.saveAsInput.Blur()
+	m.gotoInput.Blur()
+	m.replaceFindInput.Blur()
+	m.replaceWithInput.Blur()
 	m.textarea.Focus()
 	m.status = m.defaultStatus()
 	return textarea.Blink
+}
+
+func (m *model) anyOverlayActive() bool {
+	return m.piping || m.previewing || m.pickingFile || m.searching ||
+		m.savingAs || m.goingToLine || m.replacing || m.helping
+}
+
+func (m *model) closeOtherOverlays() {
+	m.piping = false
+	m.previewing = false
+	m.pickingFile = false
+	m.searching = false
+	m.savingAs = false
+	m.goingToLine = false
+	m.replacing = false
+	m.helping = false
+	m.pipeInput.Blur()
+	m.searchInput.Blur()
+	m.saveAsInput.Blur()
+	m.gotoInput.Blur()
+	m.replaceFindInput.Blur()
+	m.replaceWithInput.Blur()
+	m.textarea.Blur()
+}
+
+func byteOffsetAt(content string, targetLine, targetCol int) int {
+	if targetLine <= 0 && targetCol <= 0 {
+		return 0
+	}
+	line := 0
+	i := 0
+	for i < len(content) && line < targetLine {
+		if content[i] == '\n' {
+			line++
+		}
+		i++
+	}
+	col := 0
+	for i < len(content) && content[i] != '\n' && col < targetCol {
+		_, size := utf8.DecodeRuneInString(content[i:])
+		i += size
+		col++
+	}
+	return i
+}
+
+func lineColAtByte(content string, bytePos int) (line, col int) {
+	if bytePos > len(content) {
+		bytePos = len(content)
+	}
+	for i := 0; i < bytePos; {
+		if content[i] == '\n' {
+			line++
+			col = 0
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(content[i:])
+		i += size
+		col++
+	}
+	return line, col
+}
+
+func (m *model) replaceNext(find, repl string) {
+	if find == "" {
+		m.status = "Find text cannot be empty"
+		return
+	}
+	content := m.textarea.Value()
+	startByte := byteOffsetAt(content, m.textarea.Line(), m.textarea.LineInfo().CharOffset)
+	matchByte := -1
+	if idx := strings.Index(content[startByte:], find); idx != -1 {
+		matchByte = startByte + idx
+	} else if idx := strings.Index(content, find); idx != -1 {
+		matchByte = idx
+	}
+	if matchByte == -1 {
+		m.status = fmt.Sprintf("No matches found for '%s'", find)
+		return
+	}
+
+	m.pushUndo()
+	updated := content[:matchByte] + repl + content[matchByte+len(find):]
+	m.textarea.SetValue(updated)
+	newLine, newCol := lineColAtByte(updated, matchByte+len(repl))
+	m.moveCursorTo(newLine, newCol)
+	m.dirty = true
+	m.quitWarn = false
+	m.refreshMetricsNow()
+	m.status = fmt.Sprintf("Replaced 1 match of '%s' (Enter: next • Ctrl+A: all • Ctrl+Z: undo)", find)
+}
+
+func (m *model) replaceAll(find, repl string) bool {
+	if find == "" {
+		m.status = "Find text cannot be empty"
+		return false
+	}
+	content := m.textarea.Value()
+	count := strings.Count(content, find)
+	if count == 0 {
+		m.status = fmt.Sprintf("No matches found for '%s'", find)
+		return false
+	}
+	m.pushUndo()
+	m.textarea.SetValue(strings.ReplaceAll(content, find, repl))
+	m.dirty = true
+	m.quitWarn = false
+	m.refreshMetricsNow()
+	m.status = fmt.Sprintf("Replaced %d occurrence(s) of '%s' (Ctrl+Z to undo)", count, find)
+	return true
 }
 
 func runShellPipeCmd(seq int, cmdStr, input string) tea.Cmd {
@@ -344,6 +584,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
+	case metricsRefreshMsg:
+		if msg.seq == m.metricsSeq {
+			m.refreshMetricsNow()
+		}
+		return m, nil
+
 	case pipeResultMsg:
 		if msg.seq != m.pipeSeq {
 			return m, nil
@@ -364,152 +610,253 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.searchInput.Width = max(10, msg.Width-10)
 		m.pipeInput.Width = max(10, msg.Width-10)
 		m.saveAsInput.Width = max(10, msg.Width-12)
+		m.gotoInput.Width = max(10, msg.Width-15)
+		half := max(10, (msg.Width-24)/2)
+		m.replaceFindInput.Width = half
+		m.replaceWithInput.Width = half
 		if m.previewing {
 			m.refreshPreview()
 		}
 
 	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC:
-			if m.pipedOut {
-				m.aborted = true
-				m.emitStdout = false
-				return m, tea.Quit
-			}
-			if m.piping || m.previewing || m.searching || m.pickingFile || m.savingAs {
-				return m, m.exitOverlaysToEdit()
-			}
+		if !msg.Paste {
+			switch msg.Type {
+			case tea.KeyCtrlC:
+				if m.pipedOut {
+					m.aborted = true
+					m.emitStdout = false
+					return m, tea.Quit
+				}
+				if m.anyOverlayActive() {
+					return m, m.exitOverlaysToEdit()
+				}
 
-		case tea.KeyCtrlD:
-			if m.pipedOut {
-				m.emitStdout = true
-				return m, tea.Quit
-			}
+			case tea.KeyCtrlD:
+				if m.pipedOut {
+					m.emitStdout = true
+					return m, tea.Quit
+				}
 
-		case tea.KeyCtrlQ:
-			if m.pipedOut {
-				if !m.quitWarn {
-					m.status = "Ctrl+D: Emit to stdout & quit | Ctrl+Q again: Quit without emitting"
+			case tea.KeyCtrlQ:
+				if m.pipedOut {
+					if !m.quitWarn {
+						m.status = "Ctrl+D: Emit to stdout & quit | Ctrl+Q again: Quit without emitting"
+						m.quitWarn = true
+						return m, nil
+					}
+					m.emitStdout = false
+					return m, tea.Quit
+				}
+				if m.dirty && !m.quitWarn {
+					m.status = "Unsaved changes! Press Ctrl+Q again to quit."
 					m.quitWarn = true
 					return m, nil
 				}
-				m.emitStdout = false
 				return m, tea.Quit
-			}
-			if m.dirty && !m.quitWarn {
-				m.status = "Unsaved changes! Press Ctrl+Q again to quit."
-				m.quitWarn = true
+
+			case tea.KeyCtrlS:
+				if !m.hasFile && m.pipedOut {
+					m.emitStdout = true
+					return m, tea.Quit
+				}
+				target := m.filename
+				if !m.hasFile {
+					target = "untitled.txt"
+				}
+				if err := m.saveBufferTo(target); err != nil {
+					m.status = fmt.Sprintf("Error saving: %v", err)
+				} else {
+					m.status = fmt.Sprintf("Saved %d bytes to %s", len(m.textarea.Value()), target)
+				}
 				return m, nil
-			}
-			return m, tea.Quit
 
-		case tea.KeyCtrlS:
-			if !m.hasFile && m.pipedOut {
-				m.emitStdout = true
-				return m, tea.Quit
-			}
-			target := m.filename
-			if !m.hasFile {
-				target = "untitled.txt"
-			}
-			if err := m.saveBufferTo(target); err != nil {
-				m.status = fmt.Sprintf("Error saving: %v", err)
-			} else {
-				m.status = fmt.Sprintf("Saved %d bytes to %s", len(m.textarea.Value()), target)
-			}
-			return m, nil
+			case tea.KeyCtrlW:
+				if m.savingAs {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.savingAs = true
+				prefill := "untitled.txt"
+				if m.hasFile && m.filename != "" && m.filename != "[stdin]" {
+					prefill = m.filename
+				}
+				m.saveAsInput.SetValue(prefill)
+				m.saveAsInput.CursorEnd()
+				m.saveAsInput.Focus()
+				m.status = "Type new file path • Enter: Save • Esc: Cancel"
+				return m, textinput.Blink
 
-		case tea.KeyCtrlW:
-			if m.savingAs {
-				return m, m.exitOverlaysToEdit()
-			}
-			m.searching = false
-			m.pickingFile = false
-			m.previewing = false
-			m.piping = false
-			m.searchInput.Blur()
-			m.pipeInput.Blur()
-			m.textarea.Blur()
-			m.savingAs = true
-			prefill := "untitled.txt"
-			if m.hasFile && m.filename != "" && m.filename != "[stdin]" {
-				prefill = m.filename
-			}
-			m.saveAsInput.SetValue(prefill)
-			m.saveAsInput.CursorEnd()
-			m.saveAsInput.Focus()
-			m.status = "Type new file path • Enter: Save • Esc: Cancel"
-			return m, textinput.Blink
-
-		case tea.KeyCtrlO:
-			m.pickingFile = !m.pickingFile
-			m.searching = false
-			m.previewing = false
-			m.piping = false
-			m.savingAs = false
-			m.pipeInput.Blur()
-			m.searchInput.Blur()
-			m.saveAsInput.Blur()
-			if m.pickingFile {
-				m.textarea.Blur()
+			case tea.KeyCtrlO:
+				wasOpen := m.pickingFile
+				if wasOpen {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.pickingFile = true
 				m.status = "OPEN FILE: Up/Down: navigate • Right/Enter: open folder/file • Left: parent dir • Esc: cancel"
 				return m, m.filepicker.Init()
-			}
-			m.textarea.Focus()
-			m.status = m.defaultStatus()
-			return m, textarea.Blink
 
-		case tea.KeyCtrlP:
-			m.previewing = !m.previewing
-			m.searching = false
-			m.pickingFile = false
-			m.piping = false
-			m.savingAs = false
-			m.pipeInput.Blur()
-			m.searchInput.Blur()
-			m.saveAsInput.Blur()
-			if m.previewing {
-				m.textarea.Blur()
+			case tea.KeyCtrlP:
+				if m.previewing {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.previewing = true
 				m.refreshPreview()
 				m.preview.GotoTop()
 				m.status = "PREVIEW (Tab: switch mode • Up/Down/PgUp/PgDn: scroll • Ctrl+P or Esc: edit)"
 				return m, nil
-			}
-			m.textarea.Focus()
-			m.status = m.defaultStatus()
-			return m, textarea.Blink
 
-		case tea.KeyCtrlR:
-			if m.piping {
+			case tea.KeyCtrlR:
+				if m.piping {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.enterPipeMode()
+				return m, textinput.Blink
+
+			case tea.KeyCtrlF:
+				m.closeOtherOverlays()
+				m.searching = true
+				m.searchInput.Focus()
+				m.status = "Type to search • Enter: Next match • Esc: Back to editor"
+				return m, textinput.Blink
+
+			case tea.KeyCtrlG:
+				if m.goingToLine {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.goingToLine = true
+				m.gotoInput.SetValue("")
+				m.gotoInput.Focus()
+				m.status = fmt.Sprintf("Go to line (1-%d) • Enter: Jump • Esc: Cancel", max(1, m.textarea.LineCount()))
+				return m, textinput.Blink
+
+			case tea.KeyCtrlH:
+				if m.replacing {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.replacing = true
+				m.replaceFocus = 0
+				if m.replaceFindInput.Value() == "" && m.searchInput.Value() != "" {
+					m.replaceFindInput.SetValue(m.searchInput.Value())
+				}
+				m.replaceFindInput.CursorEnd()
+				m.replaceFindInput.Focus()
+				m.status = "FIND & REPLACE • Tab: switch field • Enter: replace next • Ctrl+A: replace all • Esc: close"
+				return m, textinput.Blink
+
+			case tea.KeyF1:
+				if m.helping {
+					return m, m.exitOverlaysToEdit()
+				}
+				m.closeOtherOverlays()
+				m.helping = true
+				m.preview.SetContent(helpOverlayText())
+				m.preview.GotoTop()
+				m.status = "HELP • Up/Down/PgUp/PgDn: scroll • F1 or Esc: back to editor"
+				return m, nil
+
+			case tea.KeyCtrlV:
+				if !m.anyOverlayActive() {
+					text, err := clipboard.ReadAll()
+					if err != nil {
+						m.status = fmt.Sprintf("Clipboard error: %v", err)
+						return m, nil
+					}
+					m.pasteText(text)
+					return m, nil
+				}
+
+			case tea.KeyCtrlZ:
+				if !m.anyOverlayActive() {
+					if m.popUndo() {
+						m.status = "Undid last bulk change"
+					} else {
+						m.status = "Nothing to undo"
+					}
+					return m, nil
+				}
+			}
+		}
+
+		// Controls when Help overlay is open
+		if m.helping {
+			if msg.Type == tea.KeyEsc {
 				return m, m.exitOverlaysToEdit()
 			}
-			m.savingAs = false
-			m.saveAsInput.Blur()
-			m.enterPipeMode()
-			return m, textinput.Blink
+			m.preview, cmd = m.preview.Update(msg)
+			return m, cmd
+		}
 
-		case tea.KeyCtrlF:
-			m.previewing = false
-			m.pickingFile = false
-			m.piping = false
-			m.savingAs = false
-			m.pipeInput.Blur()
-			m.saveAsInput.Blur()
-			m.searching = true
-			m.textarea.Blur()
-			m.searchInput.Focus()
-			m.status = "Type to search • Enter: Next match • Esc: Back to editor"
-			return m, textinput.Blink
+		// Controls when Go to Line prompt is open
+		if m.goingToLine {
+			switch msg.Type {
+			case tea.KeyEsc:
+				return m, m.exitOverlaysToEdit()
 
-		case tea.KeyCtrlZ:
-			if !m.piping && !m.previewing && !m.searching && !m.pickingFile && !m.savingAs {
-				if m.popUndo() {
-					m.status = "Undid last bulk change"
+			case tea.KeyEnter:
+				raw := strings.TrimSpace(m.gotoInput.Value())
+				lineNum, err := strconv.Atoi(raw)
+				if err != nil || lineNum < 1 {
+					m.status = fmt.Sprintf("Invalid line number %q (enter 1-%d)", raw, max(1, m.textarea.LineCount()))
+					return m, nil
+				}
+				maxLines := max(1, m.textarea.LineCount())
+				if lineNum > maxLines {
+					lineNum = maxLines
+				}
+				m.moveCursorTo(lineNum-1, 0)
+				blinkCmd := m.exitOverlaysToEdit()
+				m.status = fmt.Sprintf("Jumped to line %d", lineNum)
+				return m, blinkCmd
+			}
+
+			m.gotoInput, cmd = m.gotoInput.Update(msg)
+			return m, cmd
+		}
+
+		// Controls when Find & Replace bar is open
+		if m.replacing {
+			switch msg.Type {
+			case tea.KeyEsc:
+				return m, m.exitOverlaysToEdit()
+
+			case tea.KeyTab, tea.KeyShiftTab:
+				if m.replaceFocus == 0 {
+					m.replaceFocus = 1
+					m.replaceFindInput.Blur()
+					m.replaceWithInput.Focus()
 				} else {
-					m.status = "Nothing to undo"
+					m.replaceFocus = 0
+					m.replaceWithInput.Blur()
+					m.replaceFindInput.Focus()
+				}
+				return m, textinput.Blink
+
+			case tea.KeyEnter:
+				m.replaceNext(m.replaceFindInput.Value(), m.replaceWithInput.Value())
+				return m, nil
+
+			case tea.KeyCtrlA:
+				findVal := m.replaceFindInput.Value()
+				replVal := m.replaceWithInput.Value()
+				if m.replaceAll(findVal, replVal) {
+					statusMsg := m.status
+					blinkCmd := m.exitOverlaysToEdit()
+					m.status = statusMsg
+					return m, blinkCmd
 				}
 				return m, nil
 			}
+
+			if m.replaceFocus == 0 {
+				m.replaceFindInput, cmd = m.replaceFindInput.Update(msg)
+			} else {
+				m.replaceWithInput, cmd = m.replaceWithInput.Update(msg)
+			}
+			return m, cmd
 		}
 
 		// Controls when File Picker is open
@@ -607,6 +954,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.textarea.SetValue(m.pipeOutput)
 					m.dirty = true
 					m.quitWarn = false
+					m.refreshMetricsNow()
 					if len(m.pipeHistory) == 0 || m.pipeHistory[len(m.pipeHistory)-1] != cmdStr {
 						m.pipeHistory = append(m.pipeHistory, cmdStr)
 					}
@@ -707,10 +1055,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
-	prevVal := m.textarea.Value()
+	if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.Paste && keyMsg.Type == tea.KeyRunes && len(keyMsg.Runes) > 0 {
+		m.pasteText(string(keyMsg.Runes))
+		return m, nil
+	}
+
+	prevLen := m.textarea.Length()
+	prevLines := m.textarea.LineCount()
 	m.textarea, cmd = m.textarea.Update(msg)
-	if m.textarea.Value() != prevVal {
+	if m.textarea.Length() != prevLen || m.textarea.LineCount() != prevLines {
 		m.dirty = true
+		return m, tea.Batch(cmd, m.scheduleMetricsRefresh())
+	}
+	if keyMsg, ok := msg.(tea.KeyMsg); ok && isMutatingKey(keyMsg) {
+		m.dirty = true
+		return m, tea.Batch(cmd, m.scheduleMetricsRefresh())
 	}
 
 	return m, cmd
@@ -727,7 +1086,9 @@ func (m model) View() string {
 	}
 
 	modeLabel := "EDIT"
-	if m.piping {
+	if m.helping {
+		modeLabel = "HELP"
+	} else if m.piping {
 		modeLabel = "PIPE WORKBENCH"
 	} else if m.previewing {
 		modeLabel = "PREVIEW: " + m.previewMode.String()
@@ -735,18 +1096,23 @@ func (m model) View() string {
 		modeLabel = "OPEN FILE"
 	} else if m.savingAs {
 		modeLabel = "SAVE AS"
+	} else if m.goingToLine {
+		modeLabel = "GO TO LINE"
+	} else if m.replacing {
+		modeLabel = "FIND & REPLACE"
 	}
 
-	val := m.textarea.Value()
-	bufType := strings.ToUpper(detectBufferType(m.filename, m.explicitExt, val))
+	bufType := m.cachedBufType
+	if bufType == "" {
+		bufType = "TXT"
+	}
 	pipeBadge := ""
 	if m.pipedOut {
 		pipeBadge = " [PIPE OUT]"
 	}
-	words, chars := countWordsAndChars(val)
 
 	statusBar := statusStyle.Render(
-		fmt.Sprintf(" [%s] [%s]%s %s%s  |  Ln %d  |  %d words, %d chars", modeLabel, bufType, pipeBadge, m.filename, modFlag, m.textarea.Line()+1, words, chars),
+		fmt.Sprintf(" [%s] [%s]%s %s%s  |  Ln %d  |  %d words, %d chars", modeLabel, bufType, pipeBadge, m.filename, modFlag, m.textarea.Line()+1, m.cachedWords, m.cachedChars),
 	)
 
 	var body string
@@ -757,6 +1123,12 @@ func (m model) View() string {
 			Foreground(lipgloss.Color("205")).
 			Render(" Browse: " + m.filepicker.CurrentDirectory)
 		body = header + "\n\n" + m.filepicker.View()
+	case m.helping:
+		header := lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("39")).
+			Render(" KEYBOARD SHORTCUTS & PIPE COMMANDS")
+		body = header + "\n\n" + m.preview.View()
 	case m.piping:
 		body = " " + m.pipeHeader + "\n\n" + m.preview.View()
 	case m.previewing:
@@ -772,6 +1144,10 @@ func (m model) View() string {
 		bottomBar = m.pipeInput.View()
 	} else if m.savingAs {
 		bottomBar = m.saveAsInput.View()
+	} else if m.goingToLine {
+		bottomBar = m.gotoInput.View()
+	} else if m.replacing {
+		bottomBar = m.replaceFindInput.View() + "  " + m.replaceWithInput.View()
 	}
 
 	return fmt.Sprintf("%s\n%s\n%s", body, statusBar, bottomBar)
